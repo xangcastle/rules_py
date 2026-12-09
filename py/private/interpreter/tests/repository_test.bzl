@@ -19,11 +19,9 @@ def _feature_filegroups_exclude_pycache_test_impl(ctx):
     for line in globs:
         asserts.true(env, _PYCACHE_EXCLUDE in line, line)
 
-    # The feature patterns are still carved out of _core.
+    # The feature patterns, including POSIX-only ones, are carved out of _core.
     asserts.true(env, "lib/python3.13/pydoc_data/**" in excludes)
-
-    # Windows generates no feature filegroups.
-    asserts.equals(env, ("", []), repository_testlib.feature_filegroups("lib/python3.13", True))
+    asserts.true(env, "lib/libtcl*" in excludes)
 
     return unittest.end(env)
 
@@ -41,6 +39,13 @@ def _build_file(abi_flags, is_macos = False, is_windows = False):
         releaselevel = "final",
         serial = "0",
     )
+
+def _target(content, name):
+    """The text of the target `name` in generated BUILD `content`, or "" if absent."""
+    start = content.find('name = "{}"'.format(name))
+    if start < 0:
+        return ""
+    return content[start:content.index("\n)\n", start)]
 
 def _freethreaded_stdlib_excludes_test_impl(ctx):
     env = unittest.begin(ctx)
@@ -73,6 +78,39 @@ def _freethreaded_stdlib_excludes_test_impl(ctx):
     return unittest.end(env)
 
 freethreaded_stdlib_excludes_test = unittest.make(_freethreaded_stdlib_excludes_test_impl)
+
+def _windows_features_test_impl(ctx):
+    env = unittest.begin(ctx)
+
+    for abi_flags in ["", "t"]:
+        content = _build_file(abi_flags, is_windows = True)
+
+        # Every feature is selectable on Windows.
+        for feature in INTERPRETER_FEATURES:
+            asserts.true(env, _target(content, "_exclude_" + feature) != "", feature)
+            asserts.true(env, '":_exclude_{}": [],'.format(feature) in content, feature)
+
+        # A Windows install's standard library is Lib, free-threaded or not,
+        # and the feature patterns, including tkinter's Windows-only Tcl/Tk
+        # DLLs, are carved out of _core.
+        core_exclude = _target(content, "_core").split("exclude = ")[1]
+        for pattern in [
+            "Lib/**/test/**",
+            "Lib/idlelib/**",
+            "Lib/tkinter/**",
+            "DLLs/tcl*.dll",
+            "DLLs/zlib1.dll",
+            "DLLs/libtommath.dll",
+            "include/**",
+        ]:
+            asserts.true(env, repr(pattern) in core_exclude, pattern)
+        tkinter_target = _target(content, "_feature_tkinter")
+        for pattern in ["DLLs/tcl*.dll", "DLLs/zlib1.dll", "DLLs/libtommath.dll"]:
+            asserts.true(env, repr(pattern) in tkinter_target, pattern)
+
+    return unittest.end(env)
+
+windows_features_test = unittest.make(_windows_features_test_impl)
 
 def _python_headers_gil_disabled_test_impl(ctx):
     env = unittest.begin(ctx)
@@ -272,11 +310,34 @@ def _has_py_cc_platform_attrs_test_impl(ctx):
 
 has_py_cc_platform_attrs_test = unittest.make(_has_py_cc_platform_attrs_test_impl)
 
+def _stdlib_pyc_test_impl(ctx):
+    env = unittest.begin(ctx)
+
+    for abi_flags, is_windows, stdlib in [("", False, "lib/python3.14"), ("t", False, "lib/python3.14t"), ("", True, "Lib")]:
+        case = "abi_flags={} is_windows={}".format(abi_flags, is_windows)
+        content = _build_file(abi_flags, is_windows = is_windows)
+
+        # The repository lists sources only: the bytecode is a build output,
+        # so the files are the same whichever host fetched the archive.
+        asserts.true(env, 'srcs = glob(["{}/**/*.py"]'.format(stdlib) in _target(content, "stdlib_pyc"), case)
+        asserts.true(env, '"@rules_py//py/private:precompile_pycache": [":stdlib_pyc"]' in _target(content, "runtime"), case)
+
+        # The exec runtime compiles that bytecode, so it must not carry it.
+        exec_runtime = _target(content, "exec_runtime")
+        asserts.true(env, 'files = [":files"],' in exec_runtime, case)
+        asserts.false(env, "stdlib_pyc" in exec_runtime, case)
+
+    return unittest.end(env)
+
+stdlib_pyc_test = unittest.make(_stdlib_pyc_test_impl)
+
 def repository_test_suite():
     unittest.suite(
         "repository_tests",
         feature_filegroups_exclude_pycache_test,
+        stdlib_pyc_test,
         freethreaded_stdlib_excludes_test,
+        windows_features_test,
         python_headers_gil_disabled_test,
         find_symlinks_test,
         relative_link_test,

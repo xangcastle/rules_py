@@ -171,16 +171,14 @@ def _feature_filegroups(stdlib, is_windows):
     Returns a tuple of (feature_targets_str, all_feature_exclude_patterns).
     The exclude patterns are used to carve out feature files from the core filegroup.
     """
-    if is_windows:
-        return "", []
-
     lines = []
     all_excludes = []
+    layout_include = "include_windows" if is_windows else "include_posix"
 
     for feature_name, feature_info in INTERPRETER_FEATURES.items():
         patterns = [
             p.format(stdlib = stdlib)
-            for p in feature_info["include"]
+            for p in feature_info["include"] + feature_info.get(layout_include, [])
         ]
         all_excludes.extend(patterns)
 
@@ -215,9 +213,12 @@ py_pbs_archive_toolchain(
 )
 """.format(archive = archive)
 
-    # A free-threaded build's standard library is lib/python3.14t, not
-    # lib/python3.14.
-    stdlib = "lib/python{}.{}{}".format(major, minor, "t" if "t" in abi_flags else "")
+    if is_windows:
+        stdlib = "Lib"
+    else:
+        # A free-threaded build's standard library is lib/python3.14t, not
+        # lib/python3.14.
+        stdlib = "lib/python{}.{}{}".format(major, minor, "t" if "t" in abi_flags else "")
     feature_targets, feature_excludes = _feature_filegroups(stdlib, is_windows)
 
     include_dirs = ["include"]
@@ -320,8 +321,8 @@ filegroup(
 
 """
         venv_dlls_attr = "    venv_dlls = [\":venv_dlls\"],\n"
-        core_include = '["**/*.py", "**/*.pyd", "**/*.dll", "**/*.exe", "include/**", "Lib/**", "libs/**"]'
-        core_exclude = '["Lib/**/test/**", "Lib/**/tests/**", "**/__pycache__/*.pyc*"]'
+        core_include = repr(["**/*.py", "**/*.pyd", "**/*.dll", "**/*.exe", "include/**", stdlib + "/**", "libs/**"])
+        core_exclude = repr([stdlib + "/**/test/**", stdlib + "/**/tests/**", "**/__pycache__/*.pyc*"] + feature_excludes)
     else:
         core_include = '["bin/**", "lib/**"]'
         core_exclude = repr(
@@ -334,11 +335,19 @@ filegroup(
             feature_excludes,
         )
 
+    # Only `runtime` carries the bytecode: the exec-tools toolchain compiles
+    # it, so `exec_runtime` must not depend on it, or the exec configuration,
+    # where //py:precompile is the same, would close a cycle.
+    stdlib_pyc_exclude = repr([
+        stdlib + "/**/test/**",
+        stdlib + "/**/tests/**",
+        stdlib + "/**/site-packages/**",
+    ] + feature_excludes)
+
     # Build the select() expressions for optional features
     feature_selects = ""
-    if not is_windows:
-        for feature_name in INTERPRETER_FEATURES.keys():
-            feature_selects += """\
+    for feature_name in INTERPRETER_FEATURES.keys():
+        feature_selects += """\
     + select({{
         ":_exclude_{feature}": [],
         "//conditions:default": [":_feature_{feature}"],
@@ -349,6 +358,7 @@ filegroup(
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_py//py/private/interpreter:runtime.bzl", "py_pbs_archive_toolchain", "py_runtime_toolchain")
+load("@rules_py//py/private/interpreter:stdlib_pyc.bzl", "py_stdlib_pyc")
 load("@rules_python//python/cc:py_cc_toolchain.bzl", "py_cc_toolchain")
 
 package(default_visibility = ["//visibility:public"])
@@ -389,18 +399,32 @@ filegroup(
     deps = {header_interface_deps},
 )
 
-{venv_dlls_target}py_runtime_toolchain(
+{venv_dlls_target}py_stdlib_pyc(
+    name = "stdlib_pyc",
+    srcs = glob(["{stdlib}/**/*.py"], exclude = {stdlib_pyc_exclude}),
+    interpreter_version_info = {version_info},
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+)
+
+py_runtime_toolchain(
     name = "runtime",
+    abi_flags = "{abi_flags}",
+    files = [":files"] + select({{
+        "@rules_py//py/private:precompile_pycache": [":stdlib_pyc"],
+        "//conditions:default": [],
+    }}),
+    interpreter = "{python_bin}",
+    interpreter_version_info = {version_info},
+    symlinks = {symlinks},
+{venv_dlls_attr})
+
+py_runtime_toolchain(
+    name = "exec_runtime",
     abi_flags = "{abi_flags}",
     files = [":files"],
     interpreter = "{python_bin}",
-    interpreter_version_info = {{
-        "major": "{major}",
-        "minor": "{minor}",
-        "micro": "{micro}",
-        "releaselevel": "{releaselevel}",
-        "serial": "{serial}",
-    }},
+    interpreter_version_info = {version_info},
     symlinks = {symlinks},
 {venv_dlls_attr})
 
@@ -432,6 +456,15 @@ py_cc_toolchain(
         core_exclude = core_exclude,
         venv_dlls_target = venv_dlls_target,
         venv_dlls_attr = venv_dlls_attr,
+        stdlib = stdlib,
+        stdlib_pyc_exclude = stdlib_pyc_exclude,
+        version_info = """{{
+        "major": "{major}",
+        "minor": "{minor}",
+        "micro": "{micro}",
+        "releaselevel": "{releaselevel}",
+        "serial": "{serial}",
+    }}""".format(major = major, minor = minor, micro = micro, releaselevel = releaselevel, serial = serial),
         symlinks = repr(dict(sorted(symlinks.items()))),
     )
 
@@ -691,7 +724,7 @@ toolchain(
             content.append(_exec_toolchain(
                 info["name"] + "_exec_tools",
                 exec_compatible_with,
-                "@{}//:runtime".format(info["repo"]),
+                "@{}//:exec_runtime".format(info["repo"]),
                 _EXEC_TOOLS_TOOLCHAIN_TYPE,
                 target_settings = [version_setting, freethreaded_setting],
             ))
@@ -701,7 +734,7 @@ toolchain(
     # interpreter, so configurations matching no version-gated entry (e.g. the
     # version flags at defaults not provisioned by this hub) fall back to the
     # platform's highest provisioned version.
-    content.extend(_fallback_toolchains(exec_tools_fallbacks, "exec_tools", "runtime", _EXEC_TOOLS_TOOLCHAIN_TYPE))
+    content.extend(_fallback_toolchains(exec_tools_fallbacks, "exec_tools", "exec_runtime", _EXEC_TOOLS_TOOLCHAIN_TYPE))
 
     content.append("""
 exports_files(
